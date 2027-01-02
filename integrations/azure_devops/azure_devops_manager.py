@@ -15,7 +15,6 @@ from integrations.azure_devops.azure_devops_view import (
 )
 from integrations.manager import Manager
 from integrations.models import Message, SourceType
-from integrations.resolver_org_router import org_note_for_reply
 from integrations.types import ResolverViewInterface
 from integrations.utils import (
     CONVERSATION_URL,
@@ -190,12 +189,9 @@ class AzureDevOpsManager(Manager[AzureDevOpsViewType]):
                     saas_user_auth,
                 )
                 conversation_link = CONVERSATION_URL.format(azure_view.conversation_id)
-                org_note = await org_note_for_reply(
-                    user_info.keycloak_user_id, azure_view.resolved_org_id
-                )
                 msg_info = (
                     f"I'm on it! {user_info.username} can track my progress "
-                    f'[here]({conversation_link}){org_note}'
+                    f'[here]({conversation_link})'
                 )
             except DailySandboxLimitReached:
                 msg_info = get_usage_limit_message(azure_view.user_info.username)

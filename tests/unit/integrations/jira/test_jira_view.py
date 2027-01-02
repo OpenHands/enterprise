@@ -173,14 +173,6 @@ class TestJiraNewConversationView:
         assert 'conv-123' in response
         assert 'started without a repository' not in response
 
-    def test_get_response_msg_names_the_org_it_picked(self, new_conversation_view):
-        """Someone in several orgs is told which one the conversation is in."""
-        new_conversation_view.org_note = ' in the Payments organization'
-
-        response = new_conversation_view.get_response_msg()
-
-        assert response.endswith('] in the Payments organization.')
-
     def test_get_response_msg_without_repo(self, new_conversation_view):
         new_conversation_view.selected_repo = None
 

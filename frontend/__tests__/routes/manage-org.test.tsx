@@ -790,28 +790,5 @@ describe("Manage Org Route", () => {
         await screen.findByTestId("git-conversation-routing"),
       ).toBeInTheDocument();
     });
-
-    it("should hide the section on a self-hosted install, which does not route by claim", async () => {
-      // Arrange
-      vi.spyOn(OptionService, "getConfig").mockResolvedValue(
-        createMockWebClientConfig({
-          app_mode: "saas",
-          feature_flags: {
-            ...createMockWebClientConfig().feature_flags,
-            deployment_mode: "self_hosted",
-          },
-        }),
-      );
-
-      // Act
-      renderManageOrg();
-      await screen.findByTestId("manage-org-screen");
-
-      // Assert
-      await screen.findByTestId("delete-org-bar");
-      expect(
-        screen.queryByTestId("git-conversation-routing"),
-      ).not.toBeInTheDocument();
-    });
   });
 });

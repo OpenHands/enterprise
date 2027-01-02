@@ -16,7 +16,6 @@ from integrations.gitlab.gitlab_view import (
 )
 from integrations.manager import Manager
 from integrations.models import Message, SourceType
-from integrations.resolver_org_router import org_note_for_reply
 from integrations.types import ResolverViewInterface
 from integrations.utils import (
     CONVERSATION_URL,
@@ -232,10 +231,7 @@ class GitlabManager(Manager[GitlabViewType]):
                 # V1 callback processors are registered by the view during conversation creation
 
                 conversation_link = CONVERSATION_URL.format(conversation_id_hex)
-                org_note = await org_note_for_reply(
-                    user_info.keycloak_user_id, gitlab_view.resolved_org_id
-                )
-                msg_info = f"I'm on it! {user_info.username} can track my progress [here]({conversation_link}){org_note}"
+                msg_info = f"I'm on it! {user_info.username} can track my progress [here]({conversation_link})"
 
             except DailySandboxLimitReached:
                 msg_info = get_usage_limit_message(user_info.username)

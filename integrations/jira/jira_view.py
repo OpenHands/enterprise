@@ -29,11 +29,7 @@ from integrations.mentioned_repositories import (
     verify_mentioned_repos,
 )
 from integrations.resolver_context import ResolverUserContext
-from integrations.resolver_org_router import (
-    org_note_for_reply,
-    resolve_org_for_repo,
-    resolve_org_for_user,
-)
+from integrations.resolver_org_router import resolve_org_for_repo
 from integrations.utils import (
     CONVERSATION_URL,
     infer_repo_from_message,
@@ -98,8 +94,6 @@ class JiraNewConversationView(JiraViewInterface):
 
     # Resolved org ID for V1 conversations
     resolved_org_id: UUID | None = None
-    # Names that org in the reply when the user belongs to several.
-    org_note: str = ''
     additional_repos: list[Repository] = field(default_factory=list)
     inaccessible_repos: list[str] = field(default_factory=list)
     skipped_repos: list[str] = field(default_factory=list)
@@ -234,9 +228,6 @@ class JiraNewConversationView(JiraViewInterface):
         conversation_id = uuid4()
         self.conversation_id = conversation_id.hex
         self.resolved_org_id = await self._get_resolved_org_id()
-        self.org_note = await org_note_for_reply(
-            self.jira_user.keycloak_user_id, self.resolved_org_id
-        )
 
         return conversation_id
 
@@ -326,7 +317,7 @@ class JiraNewConversationView(JiraViewInterface):
         """Resolve the org ID for V1 conversations."""
         selected_repo = self.selected_repo
         if not selected_repo:
-            return await resolve_org_for_user(self.jira_user.keycloak_user_id)
+            return None
 
         provider_tokens = await self.saas_user_auth.get_provider_tokens()
         if not provider_tokens:
@@ -356,7 +347,7 @@ class JiraNewConversationView(JiraViewInterface):
             prefix += '!'
         else:
             prefix = "I'm on it!"
-        message = f'{prefix} {self.payload.display_name} can [track my progress here|{conversation_link}]{self.org_note}.'
+        message = f'{prefix} {self.payload.display_name} can [track my progress here|{conversation_link}].'
         message += MentionedRepositories(
             inaccessible=self.inaccessible_repos, skipped=self.skipped_repos
         ).notes()

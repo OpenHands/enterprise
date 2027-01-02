@@ -7,9 +7,6 @@ This service is optimized for high-traffic scenarios:
 3. Forwards minimal payload to automation service (just org_id + payload)
 4. Access control checks are deferred to automation execution time
 
-A self-hosted install does not use Git org claims: steps 1 and 2 are replaced
-by sending the event to every org that has an automation on the source.
-
 Supports multiple Git providers (GitHub, GitLab, Bitbucket, etc.).
 
 The lazy access control approach means:
@@ -27,7 +24,7 @@ import hmac
 import json
 import os
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 from uuid import UUID
 
@@ -38,10 +35,7 @@ from jmespath import exceptions as jmespath_exceptions
 from integrations.azure_devops.azure_devops_payload import (
     extract_org as extract_azure_devops_org,
 )
-from integrations.resolver_org_router import (
-    resolve_org_for_repo,
-    uses_git_org_claims,
-)
+from integrations.resolver_org_router import resolve_org_for_repo
 from openhands.app_server.integrations.provider import ProviderType
 from openhands.app_server.utils.logger import openhands_logger as logger
 from server.auth.constants import (
@@ -49,7 +43,6 @@ from server.auth.constants import (
     AUTOMATION_SERVICE_URL,
     AUTOMATION_WEBHOOK_SECRET,
 )
-from server.auth.org_access import OrgNotUsableError, assert_org_usable_for_product
 from server.auth.token_manager import TokenManager
 from storage.default_org_service import get_default_org_config
 from storage.org_store import OrgStore
@@ -157,8 +150,7 @@ class RequestedEventTypesCacheEntry:
     loaded_at: float
     events_seen: int = 0
     # Orgs with an automation on the source, for sources fanned out to them.
-    # None when the automation service did not report them.
-    org_ids: list[UUID] | None = None
+    org_ids: list[UUID] = field(default_factory=list)
 
 
 class AutomationEventService:
@@ -222,17 +214,6 @@ class AutomationEventService:
             ):
                 return
 
-            if not uses_git_org_claims():
-                automation_org_ids = await self._get_automation_org_ids(provider.value)
-                # None: the automation service did not say which orgs have an
-                # automation (an older version, or it could not be reached),
-                # so route the event as before.
-                if automation_org_ids is not None:
-                    await self._forward_event_to_orgs(
-                        provider, payload, automation_org_ids, delivery_id
-                    )
-                    return
-
             # Resolve org context (org_id and git_org name) - uses Redis cache
             org_context = await self._resolve_org_context(provider, payload)
             if not org_context:
@@ -266,61 +247,6 @@ class AutomationEventService:
             )
             # Don't re-raise in background task - just log for debugging
 
-    async def _get_automation_org_ids(self, source: str) -> list[UUID] | None:
-        """Orgs with an enabled automation on the source, or None if unknown."""
-        metadata = await self._get_requested_event_metadata(source)
-        return metadata.org_ids if metadata else None
-
-    async def _forward_event_to_orgs(
-        self,
-        provider: ProviderType,
-        payload: dict[str, Any],
-        org_ids: list[UUID],
-        delivery_id: str | None,
-    ) -> None:
-        """Send a Git event to every org with an automation on its source.
-
-        Each org's automations match the event with their own filters. The
-        delivery id is the same for every org, so a redelivery is dropped per
-        org.
-        """
-        git_org_name, _, _ = self._extract_owner_info(provider, payload)
-        if not git_org_name:
-            logger.warning(
-                f'[AutomationEventService] No repository owner in '
-                f'{provider.value} payload, skipping'
-            )
-            return
-
-        for org_id in org_ids:
-            try:
-                await assert_org_usable_for_product(
-                    org_id, allow_instance_super_admin=False
-                )
-                event_payload = self._build_event_payload(
-                    OrgContext(org_id=org_id, git_org=git_org_name), payload
-                )
-                await self._send_to_automation_service(
-                    provider, org_id, event_payload, delivery_id=delivery_id
-                )
-            except OrgNotUsableError:
-                logger.info(
-                    f'[AutomationEventService] Not forwarding {provider.value} '
-                    f'event to suspended org {org_id}'
-                )
-            except (aiohttp.ClientError, asyncio.TimeoutError):
-                logger.exception(
-                    f'[AutomationEventService] Network error forwarding '
-                    f'{provider.value} event (org_id={org_id})',
-                    stack_info=True,
-                )
-            except Exception:
-                logger.exception(
-                    f'[AutomationEventService] Unexpected error forwarding '
-                    f'{provider.value} event (org_id={org_id})',
-                    stack_info=True,
-                )
-
     async def forward_jira_dc_event(
         self,
         org_id: UUID | None,
@@ -344,7 +270,7 @@ class AutomationEventService:
             return
 
         target_org_ids = [org_id] if org_id else []
-        for automation_org_id in (metadata.org_ids or []) if metadata else []:
+        for automation_org_id in metadata.org_ids if metadata else []:
             if automation_org_id not in target_org_ids:
                 target_org_ids.append(automation_org_id)
         if not target_org_ids:
@@ -518,16 +444,12 @@ class AutomationEventService:
         url = f'{base_url}/v1/events/{source}/requested-types'
         payload_bytes = source.encode('utf-8')
         headers = {'X-Hub-Signature-256': self._sign_payload(payload_bytes)}
-        # Without claims, a Git event goes to every org with an automation on
-        # the source, so ask which those are.
-        params = None if uses_git_org_claims() else {'include_org_ids': 'true'}
 
         try:
             async with aiohttp.ClientSession() as session:
                 async with session.get(
                     url,
                     headers=headers,
-                    params=params,
                     timeout=aiohttp.ClientTimeout(total=AUTOMATION_SERVICE_TIMEOUT),
                 ) as resp:
                     if resp.status >= 400:
@@ -584,18 +506,15 @@ class AutomationEventService:
                     requested_event_types = {
                         item for item in event_types if isinstance(item, str)
                     }
-                    reported_org_ids = data.get('org_ids')
-                    org_ids: list[UUID] | None = None
-                    if isinstance(reported_org_ids, list):
-                        org_ids = []
-                        for item in reported_org_ids:
-                            try:
-                                org_ids.append(UUID(str(item)))
-                            except ValueError:
-                                logger.warning(
-                                    f'[AutomationEventService] Ignoring invalid '
-                                    f'{source} org id: {item}'
-                                )
+                    org_ids = []
+                    for item in data.get('org_ids') or []:
+                        try:
+                            org_ids.append(UUID(str(item)))
+                        except ValueError:
+                            logger.warning(
+                                f'[AutomationEventService] Ignoring invalid '
+                                f'{source} org id: {item}'
+                            )
                     logger.info(
                         f'[AutomationEventService] Refreshed event forwarding '
                         f'metadata for {source}: requested_event_types='
