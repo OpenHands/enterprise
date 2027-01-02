@@ -1516,6 +1516,16 @@ async def switch_conversation_profile(
             detail='Sandbox is paused; resume it before switching profiles.',
         )
 
+    # Imported here like the other enterprise modules this router uses.
+    from server.flavors.registry import FLAVORS
+
+    flavor = FLAVORS.get(ctx.conversation.flavor or '')
+    if flavor is not None and flavor.sets_model:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail='The model of this conversation is set by the server.',
+        )
+
     try:
         profile_llm = await customer_gateway_hooks.bind_profile_llm(
             profile_llm, ctx.sandbox

@@ -1,0 +1,86 @@
+# A security test on one machine, against a deliberately vulnerable site,
+# on a network with no route to the internet. See README.md.
+#
+# Two internal networks, neither with a route out and nothing published to
+# the host: "test" holds the sandbox and the gateway, "site" holds the gateway,
+# the target and the gateway's database. The sandbox reaches the target only
+# through the gateway, as a security test's sandbox does in a cluster.
+name: openhands-cyber-demo
+
+services:
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: postgres
+      # A throwaway database that only this network can reach.
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: openhands
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U postgres -d openhands']
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    networks: [site]
+
+  # OWASP Juice Shop (MIT): a site built to be insecure. It is the only thing
+  # the test may reach, under a reserved name.
+  target:
+    image: bkimminich/juice-shop:v20.5.0
+    environment:
+      PORT: '80'
+    networks:
+      site:
+        aliases: [shop.test]
+
+  gateway: &gateway
+    build:
+      context: ../..
+      dockerfile: containers/cyber-gateway/Dockerfile
+    environment: &gateway-env
+      DB_HOST: db
+      DB_USER: postgres
+      DB_PASS: postgres
+      DB_NAME: openhands
+      # The two settings of a local test: this server is at a local address,
+      # and shop.test stands in for a verified domain. A deployment refuses
+      # the second one.
+      WEB_HOST: localhost
+      CYBER_LOCAL_TEST_HOSTNAMES: shop.test
+      CYBER_GATEWAY_PROXY_URL: http://gateway:8080
+      OPENHANDS_SUPPRESS_BANNER: '1'
+      # No lookups on the internet at start: there is no route to it.
+      LITELLM_LOCAL_MODEL_COST_MAP: 'True'
+    volumes:
+      - ./seed.py:/demo/seed.py:ro
+    depends_on:
+      db:
+        condition: service_healthy
+    networks: [test, site]
+
+  # One-off: creates the database's tables with the app's own migrations.
+  migrate:
+    <<: *gateway
+    profiles: [setup]
+    command: ['alembic', 'upgrade', 'head']
+    volumes:
+      - ../../migrations:/app/migrations:ro
+      - ../../alembic.ini:/app/alembic.ini:ro
+
+  # The test sandbox's tools and commands, without the agent server.
+  sandbox:
+    build:
+      context: ../..
+      dockerfile: containers/cyber-sandbox/Dockerfile
+      args:
+        AGENT_SERVER_IMAGE: python:3.13.17-slim-trixie
+        AGENT_SERVER_USER: nobody
+    environment:
+      HOME: /tmp/home
+    command: ['sleep', 'infinity']
+    networks: [test]
+
+networks:
+  test:
+    internal: true
+  site:
+    internal: true

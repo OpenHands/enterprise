@@ -54,6 +54,7 @@ from openhands.app_server.app_conversation.app_conversation_info_service import 
     AppConversationInfoServiceInjector,
 )
 from openhands.app_server.app_conversation.app_conversation_models import (
+    FLAVOR_TAG_KEY,
     AppConversationInfo,
     AppConversationInfoPage,
     AppConversationSortOrder,
@@ -541,7 +542,9 @@ class SQLAppConversationInfoService(AppConversationInfoService):
             # A flavor is set once. No later save, whoever rebuilt the model,
             # can change or clear it; a row saved without one may still get it
             # (the webhook can insert a bare row before the start saves).
+            # Its tag stays with it.
             stored.flavor = flavor
+            stored.tags = {**(stored.tags or {}), FLAVOR_TAG_KEY: flavor}
         if preserve_title and existing is not None:
             # Webhooks must not overwrite a title settled after their initial read.
             del stored.title

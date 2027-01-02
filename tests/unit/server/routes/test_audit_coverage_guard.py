@@ -20,6 +20,12 @@ from server.services.audit_service import (
     AUTH_PROVIDER_DELETED,
     AUTH_PROVIDER_UPDATED,
     AUTH_PROVIDER_USER_LINK_UPDATED,
+    CYBER_AUTHORIZATION_CONFIRMED,
+    CYBER_DOMAIN_ADDED,
+    CYBER_DOMAIN_CHECKED,
+    CYBER_DOMAIN_REMOVED,
+    CYBER_FINDING_STATUS_CHANGED,
+    CYBER_RUN_STOPPED,
     FEATURE_FLAG_CREATED,
     FEATURE_FLAG_DELETED,
     FEATURE_FLAG_RULE_ADDED,
@@ -86,6 +92,15 @@ from server.services.audit_service import (
 from tests.unit.server.routes.test_service_account_guard import _scan_saas_routes
 
 AUDITED: dict[tuple[str, str], str] = {
+    ('POST', '/api/v1/cyber/domains'): CYBER_DOMAIN_ADDED,
+    ('POST', '/api/v1/cyber/domains/{domain_id}/check'): CYBER_DOMAIN_CHECKED,
+    ('DELETE', '/api/v1/cyber/domains/{domain_id}'): CYBER_DOMAIN_REMOVED,
+    (
+        'POST',
+        '/api/v1/cyber/domains/{domain_id}/authorizations',
+    ): CYBER_AUTHORIZATION_CONFIRMED,
+    ('POST', '/api/v1/cyber/runs/{run_id}/stop'): CYBER_RUN_STOPPED,
+    ('PATCH', '/api/v1/cyber/findings/{finding_id}'): CYBER_FINDING_STATUS_CHANGED,
     ('POST', '/api/organizations/{org_id}/secrets'): ORG_SECRET_CREATED,
     ('PUT', '/api/organizations/{org_id}/secrets/{secret_name}'): ORG_SECRET_UPDATED,
     (
