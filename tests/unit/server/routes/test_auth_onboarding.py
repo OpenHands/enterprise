@@ -392,6 +392,27 @@ class TestBuildCrossAppRedirectUrl:
             == 'https://example.com/external-mcp/consent?request=opaque_handle'
         )
 
+    def test_returns_to_an_extra_agent_canvas_mount_when_one_is_configured(self):
+        # Arrange
+        login_url = 'https://example.com/login?returnTo=%2Fcyber%2Fconversations%2Fabc'
+
+        # Act
+        with patch('server.routes.auth.AGENT_CANVAS_EXTRA_MOUNTS', ('/code', '/cyber')):
+            result = _build_cross_app_redirect_url(login_url, 'https://example.com')
+
+        # Assert
+        assert result == 'https://example.com/cyber/conversations/abc'
+
+    def test_does_not_return_to_a_mount_that_is_not_configured(self):
+        # Arrange
+        login_url = 'https://example.com/login?returnTo=%2Fcyber%2Fconversations%2Fabc'
+
+        # Act
+        result = _build_cross_app_redirect_url(login_url, 'https://example.com')
+
+        # Assert
+        assert result == login_url
+
     def test_unwraps_legacy_login_redirect_to_automations(self):
         result = _build_cross_app_redirect_url(
             'https://example.com/login?redirect=%2Fautomations&login_method=github',

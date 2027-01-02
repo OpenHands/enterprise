@@ -1668,3 +1668,80 @@ class TestTagsContainsFilterSaas:
 
         # Assert
         assert count == 2
+
+
+class TestFlavorFilterSaas:
+    """Flavor filters in the SAAS service, which builds its own queries."""
+
+    @staticmethod
+    def _conversation(user_id: UUID, flavor: str | None) -> AppConversationInfo:
+        return AppConversationInfo(
+            id=uuid4(),
+            created_by_user_id=str(user_id),
+            sandbox_id='sandbox_flavor',
+            title='Flavored Conversation',
+            flavor=flavor,
+        )
+
+    @staticmethod
+    def _service(db_session: AsyncSession) -> SaasSQLAppConversationInfoService:
+        return SaasSQLAppConversationInfoService(
+            db_session=db_session,
+            user_context=SpecifyUserContext(user_id=str(USER1_ID)),
+        )
+
+    @pytest.mark.asyncio
+    async def test_search_by_flavor(
+        self,
+        async_session_with_users: AsyncSession,
+    ):
+        # Arrange
+        service = self._service(async_session_with_users)
+        cyber = self._conversation(USER1_ID, 'cyber')
+        plain = self._conversation(USER1_ID, None)
+        for info in (cyber, plain):
+            await service.save_app_conversation_info(info)
+
+        # Act
+        page = await service.search_app_conversation_info(flavor__eq='cyber')
+
+        # Assert
+        assert [item.id for item in page.items] == [cyber.id]
+
+    @pytest.mark.asyncio
+    async def test_search_unflavored_only(
+        self,
+        async_session_with_users: AsyncSession,
+    ):
+        # Arrange
+        service = self._service(async_session_with_users)
+        cyber = self._conversation(USER1_ID, 'cyber')
+        plain = self._conversation(USER1_ID, None)
+        for info in (cyber, plain):
+            await service.save_app_conversation_info(info)
+
+        # Act
+        page = await service.search_app_conversation_info(flavor__isnull=True)
+
+        # Assert
+        assert [item.id for item in page.items] == [plain.id]
+
+    @pytest.mark.asyncio
+    async def test_count_by_flavor(
+        self,
+        async_session_with_users: AsyncSession,
+    ):
+        # Arrange
+        service = self._service(async_session_with_users)
+        for flavor in ('cyber', None, None):
+            await service.save_app_conversation_info(
+                self._conversation(USER1_ID, flavor)
+            )
+
+        # Act
+        cyber = await service.count_app_conversation_info(flavor__eq='cyber')
+        unflavored = await service.count_app_conversation_info(flavor__isnull=True)
+
+        # Assert
+        assert cyber == 1
+        assert unflavored == 2

@@ -708,3 +708,84 @@ class TestGetGlobalFlagsEnvFallback:
             result = await service.get_global_flags()
         # DB row disabled -> False, not overridden by env=true.
         assert result.get('ENABLE_BILLING') is False
+
+
+class TestInviteOnly:
+    """``is_invited``: a switched-on flag admits only the contexts an INCLUDE rule names."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ('enabled', 'rules', 'context', 'expected'),
+        [
+            pytest.param(
+                True, [], {'user_id': 'u1'}, False, id='switched on, nobody invited'
+            ),
+            pytest.param(
+                True,
+                [(FeatureFlagRuleEffect.INCLUDE, {'user_id': 'u1'})],
+                {'user_id': 'u1'},
+                True,
+                id='invited user',
+            ),
+            pytest.param(
+                True,
+                [(FeatureFlagRuleEffect.INCLUDE, {'user_id': 'u1'})],
+                {'user_id': 'u2'},
+                False,
+                id='another user',
+            ),
+            pytest.param(
+                True,
+                [(FeatureFlagRuleEffect.INCLUDE, {'org_id': 'o1'})],
+                {'user_id': 'u2', 'org_id': 'o1'},
+                True,
+                id='member of an invited organization',
+            ),
+            pytest.param(
+                False,
+                [(FeatureFlagRuleEffect.INCLUDE, {'user_id': 'u1'})],
+                {'user_id': 'u1'},
+                False,
+                id='invited, but switched off',
+            ),
+            pytest.param(
+                True,
+                [
+                    (FeatureFlagRuleEffect.INCLUDE, {'user_id': 'u1'}),
+                    (FeatureFlagRuleEffect.EXCLUDE, {'user_id': 'u1'}),
+                ],
+                {'user_id': 'u1'},
+                False,
+                id='an exclusion wins',
+            ),
+        ],
+    )
+    async def test_is_invited(self, service, enabled, rules, context, expected):
+        # Arrange
+        flag_rules = [
+            _make_rule(effect, rule_id=index, **target)
+            for index, (effect, target) in enumerate(rules, start=1)
+        ]
+        p1, p2 = _patch_store(flag=_make_flag('f', enabled=enabled), rules=flag_rules)
+
+        # Act
+        with p1, p2:
+            invited = await service.is_invited('f', **context)
+
+        # Assert
+        assert invited is expected
+
+    @pytest.mark.asyncio
+    async def test_is_invited_is_off_without_a_flag_row_whatever_the_env_default(
+        self, service
+    ):
+        # Arrange
+        FeatureFlagService.register_env_default('f', 'ALLOW_BY_DEFAULT', True)
+        p1, p2 = _patch_store(flag=None, rules=[])
+
+        # Act
+        with p1, p2:
+            invited = await service.is_invited('f', user_id='u1')
+
+        # Assert
+        assert invited is False

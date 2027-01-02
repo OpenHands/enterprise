@@ -42,6 +42,7 @@ from openhands.app_server.app_conversation.app_conversation_models import (
     AGENT_PROFILE_ID_TAG_KEY,
     AGENT_PROFILE_REVISION_TAG_KEY,
     ARCHIVE_WORKSPACE_PATH_TAG_KEY,
+    FLAVOR_TAG_KEY,
     AgentType,
     AppConversation,
     AppConversationInfo,
@@ -992,6 +993,8 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         updated_at__lt: datetime | None = None,
         sandbox_id__eq: str | None = None,
         tags__contains: dict[str, str] | None = None,
+        flavor__eq: str | None = None,
+        flavor__isnull: bool | None = None,
         sort_order: AppConversationSortOrder = AppConversationSortOrder.CREATED_AT_DESC,
         page_id: str | None = None,
         limit: int = 20,
@@ -1006,6 +1009,8 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             updated_at__lt=updated_at__lt,
             sandbox_id__eq=sandbox_id__eq,
             tags__contains=tags__contains,
+            flavor__eq=flavor__eq,
+            flavor__isnull=flavor__isnull,
             sort_order=sort_order,
             page_id=page_id,
             limit=limit,
@@ -1025,6 +1030,8 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         updated_at__lt: datetime | None = None,
         sandbox_id__eq: str | None = None,
         tags__contains: dict[str, str] | None = None,
+        flavor__eq: str | None = None,
+        flavor__isnull: bool | None = None,
     ) -> int:
         return await self.app_conversation_info_service.count_app_conversation_info(
             title__contains=title__contains,
@@ -1034,6 +1041,8 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
             updated_at__lt=updated_at__lt,
             sandbox_id__eq=sandbox_id__eq,
             tags__contains=tags__contains,
+            flavor__eq=flavor__eq,
+            flavor__isnull=flavor__isnull,
         )
 
     async def get_app_conversation(
@@ -1077,6 +1086,7 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         await require_can_start_conversation(user_id)
 
         # Validate and inherit from parent conversation if provided
+        parent_info: AppConversationInfo | None = None
         if request.parent_conversation_id:
             parent_info = (
                 await self.app_conversation_info_service.get_app_conversation_info(
@@ -1107,6 +1117,9 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                 )
             request.sandbox_id = source_info.sandbox_id
             _inherit_repositories(request, source_info)
+
+        # Refused before anything is allocated: a flavor this user may not use.
+        await self._apply_flavor(request, parent_info or source_info)
 
         self._apply_suggested_task(request)
         self._apply_default_trigger(request)
@@ -1615,6 +1628,8 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                 conversation_tags['git_provider'] = git_provider.value
             if request.selected_branch:
                 conversation_tags['selected_branch'] = request.selected_branch
+            if request.flavor:
+                conversation_tags[FLAVOR_TAG_KEY] = request.flavor
 
             app_conversation_info = AppConversationInfo(
                 id=info.id,
@@ -1638,6 +1653,7 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
                 pr_number=request.pr_number,
                 additional_repositories=task._additional_repositories,
                 parent_conversation_id=request.parent_conversation_id,
+                flavor=request.flavor,
                 tags=conversation_tags,
             )
             await self.app_conversation_info_service.save_app_conversation_info(
@@ -3081,6 +3097,28 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         # Inherit LLM model from parent if not provided
         if inherit_profile and not request.llm_model and parent_info.llm_model:
             request.llm_model = parent_info.llm_model
+
+    async def _apply_flavor(
+        self,
+        request: AppConversationStartRequest,
+        origin: AppConversationInfo | None,
+    ) -> None:
+        """Settle the conversation's flavor before anything is allocated.
+
+        A conversation started from another one (as its child, or in its
+        sandbox) belongs to that conversation's flavor, whatever the request
+        says. Otherwise a requested flavor must be one this user may use.
+        """
+        if origin is not None:
+            request.flavor = origin.flavor
+            return
+        if request.flavor is None:
+            return
+
+        # Imported here like the other enterprise modules this service uses.
+        from server.flavors.service import require_conversation_flavor
+
+        await require_conversation_flavor(request.flavor, self.user_context)
 
     def _apply_default_trigger(self, request: AppConversationStartRequest) -> None:
         """Default the trigger when the caller did not supply one.
@@ -5352,6 +5390,10 @@ class LiveStatusAppConversationService(AppConversationServiceBase):
         )
         if info is None:
             return None
+
+        if info.flavor is not None and request.public:
+            # Security findings and financial data stay with their owner.
+            raise ValueError('A conversation with a flavor cannot be shared.')
 
         # Validate repository-related fields before updating
         # Pass existing branch to avoid false warnings when only updating repository

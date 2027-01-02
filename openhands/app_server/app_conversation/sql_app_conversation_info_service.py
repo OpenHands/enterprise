@@ -207,6 +207,10 @@ class StoredConversationMetadata(Base):
     )
     public: Mapped[bool | None] = mapped_column(nullable=True, index=True)
 
+    # The domain flavor the conversation belongs to (e.g. 'cyber'); NULL for an
+    # ordinary conversation. Set by the server at creation and never changed.
+    flavor: Mapped[str | None] = mapped_column(String, nullable=True, index=True)
+
     # Execution status: idle, running, paused, finished, error, stuck, deleting
     execution_status: Mapped[str | None] = mapped_column(
         String, nullable=True, index=True
@@ -258,6 +262,8 @@ class SQLAppConversationInfoService(AppConversationInfoService):
         updated_at__lt: datetime | None = None,
         sandbox_id__eq: str | None = None,
         tags__contains: dict[str, str] | None = None,
+        flavor__eq: str | None = None,
+        flavor__isnull: bool | None = None,
         sort_order: AppConversationSortOrder = AppConversationSortOrder.CREATED_AT_DESC,
         page_id: str | None = None,
         limit: int = 100,
@@ -282,6 +288,8 @@ class SQLAppConversationInfoService(AppConversationInfoService):
             updated_at__lt=updated_at__lt,
             sandbox_id__eq=sandbox_id__eq,
             tags__contains=tags__contains,
+            flavor__eq=flavor__eq,
+            flavor__isnull=flavor__isnull,
         )
 
         # Add sort order
@@ -338,6 +346,8 @@ class SQLAppConversationInfoService(AppConversationInfoService):
         updated_at__lt: datetime | None = None,
         sandbox_id__eq: str | None = None,
         tags__contains: dict[str, str] | None = None,
+        flavor__eq: str | None = None,
+        flavor__isnull: bool | None = None,
     ) -> int:
         """Count sandboxed conversations matching the given filters."""
         query = select(func.count(StoredConversationMetadata.conversation_id)).where(
@@ -354,6 +364,8 @@ class SQLAppConversationInfoService(AppConversationInfoService):
             updated_at__lt=updated_at__lt,
             sandbox_id__eq=sandbox_id__eq,
             tags__contains=tags__contains,
+            flavor__eq=flavor__eq,
+            flavor__isnull=flavor__isnull,
         )
 
         result = await self.db_session.execute(query)
@@ -370,6 +382,8 @@ class SQLAppConversationInfoService(AppConversationInfoService):
         updated_at__lt: datetime | None = None,
         sandbox_id__eq: str | None = None,
         tags__contains: dict[str, str] | None = None,
+        flavor__eq: str | None = None,
+        flavor__isnull: bool | None = None,
     ) -> Select:
         # Apply the same filters as search_app_conversations
         conditions: list[ColumnElement[bool]] = []
@@ -402,6 +416,16 @@ class SQLAppConversationInfoService(AppConversationInfoService):
                 conditions.append(
                     StoredConversationMetadata.tags[key].as_string() == value
                 )
+
+        if flavor__eq is not None:
+            conditions.append(StoredConversationMetadata.flavor == flavor__eq)
+
+        if flavor__isnull is not None:
+            conditions.append(
+                StoredConversationMetadata.flavor.is_(None)
+                if flavor__isnull
+                else StoredConversationMetadata.flavor.is_not(None)
+            )
 
         if conditions:
             query = query.where(*conditions)
@@ -499,18 +523,25 @@ class SQLAppConversationInfoService(AppConversationInfoService):
         # lifecycle webhook (which rebuilds the model without these fields) cannot
         # drift created_at forward or un-delete a soft-deleted conversation.
         deleted_at: datetime | None = None
+        flavor: str | None = None
         existing = (
             await self.db_session.execute(
                 select(
                     StoredConversationMetadata.created_at,
                     StoredConversationMetadata.deleted_at,
+                    StoredConversationMetadata.flavor,
                 ).where(StoredConversationMetadata.conversation_id == str(info.id))
             )
         ).one_or_none()
         if existing is not None:
-            created_at, deleted_at = existing
+            created_at, deleted_at, flavor = existing
 
         stored = self._stored_metadata(info, created_at, deleted_at)
+        if flavor is not None:
+            # A flavor is set once. No later save, whoever rebuilt the model,
+            # can change or clear it; a row saved without one may still get it
+            # (the webhook can insert a bare row before the start saves).
+            stored.flavor = flavor
         if preserve_title and existing is not None:
             # Webhooks must not overwrite a title settled after their initial read.
             del stored.title
@@ -585,6 +616,7 @@ class SQLAppConversationInfoService(AppConversationInfoService):
                 else None
             ),
             public=info.public,
+            flavor=info.flavor,
             tags=info.tags if info.tags else None,
             deleted_at=deleted_at,
         )
@@ -989,6 +1021,7 @@ class SQLAppConversationInfoService(AppConversationInfoService):
             ),
             sub_conversation_ids=sub_conversation_ids or [],
             public=stored.public,
+            flavor=stored.flavor,
             tags=stored.tags or {},
             created_at=created_at,
             updated_at=updated_at,

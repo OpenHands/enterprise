@@ -90,6 +90,25 @@ def _get_deployment_mode() -> str:
 
 DEPLOYMENT_MODE = _get_deployment_mode()
 
+
+def _get_agent_canvas_extra_mounts() -> tuple[str, ...]:
+    """Extra paths the same Agent Canvas build is served at, such as ``/code``.
+
+    ``AGENT_CANVAS_EXTRA_MOUNTS`` is a comma-separated list and must name the
+    paths the Agent Canvas deployment serves (its ``--extra-mount`` values).
+    Unset means none, which is how every deployment runs unless the extra
+    paths are turned on.
+    """
+    mounts = []
+    for entry in os.getenv('AGENT_CANVAS_EXTRA_MOUNTS', '').split(','):
+        mount = '/' + entry.strip().strip('/')
+        if mount != '/':
+            mounts.append(mount)
+    return tuple(mounts)
+
+
+AGENT_CANVAS_EXTRA_MOUNTS = _get_agent_canvas_extra_mounts()
+
 # Role name constants
 ROLE_OWNER = 'owner'
 ROLE_ADMIN = 'admin'

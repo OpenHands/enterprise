@@ -34,6 +34,7 @@ from openhands.app_server.app_conversation.app_conversation_info_service import 
 )
 from openhands.app_server.app_conversation.app_conversation_models import (
     ACP_SERVER_TAG_KEY,
+    FLAVOR_TAG_KEY,
     AppConversationInfo,
     ConversationTrigger,
 )
@@ -141,19 +142,32 @@ def _classify_error_type(error_message: str | None) -> str:
 def merge_conversation_tags(
     existing_tags: dict[str, str] | None,
     incoming_tags: dict[str, str] | None,
+    *,
+    flavor: str | None = None,
 ) -> dict[str, str]:
     """Merge conversation tags with incoming tags overriding existing ones.
+
+    The flavor tag is the exception: it mirrors the conversation's server-set
+    flavor, so an update from the sandbox can neither add nor change it.
 
     Args:
         existing_tags: Tags from the existing conversation (may be None)
         incoming_tags: Tags from the incoming update (may be None)
+        flavor: The existing conversation's flavor (None when it has none)
 
     Returns:
         Merged tags dict (empty dict if both inputs are None/empty)
     """
     existing = existing_tags or {}
     incoming = incoming_tags or {}
-    return {**existing, **incoming}
+    merged = {**existing, **incoming}
+    if flavor is not None:
+        merged[FLAVOR_TAG_KEY] = flavor
+    elif FLAVOR_TAG_KEY in existing:
+        merged[FLAVOR_TAG_KEY] = existing[FLAVOR_TAG_KEY]
+    else:
+        merged.pop(FLAVOR_TAG_KEY, None)
+    return merged
 
 
 async def _track_conversation_terminal(
@@ -481,7 +495,9 @@ async def on_conversation_update(
 
     # Merge tags from incoming conversation info
     # SDK can set tags via Conversation(tags=...) which includes automation context
-    merged_tags = merge_conversation_tags(existing.tags, conversation_info.tags)
+    merged_tags = merge_conversation_tags(
+        existing.tags, conversation_info.tags, flavor=existing.flavor
+    )
 
     # Determine trigger - check if tags indicate automation, then fall back to existing
     trigger = detect_automation_trigger(
@@ -545,6 +561,7 @@ async def on_conversation_update(
         # Preserve parent/child relationship and other metadata
         parent_conversation_id=existing.parent_conversation_id,
         public=existing.public,
+        flavor=existing.flavor,
         metrics=conversation_info.stats.get_combined_metrics(),
         # Store merged tags (includes automation context, skills, etc.)
         tags=merged_tags,

@@ -1645,3 +1645,134 @@ async def test_title_completion_preserves_manual_rename_and_other_columns(
     await service.save_app_conversation_info(saved)
     assert not await service.complete_title_generation(saved.id, generated)
     assert (await service.get_app_conversation_info(saved.id)).title == 'My custom name'
+
+
+class TestFlavor:
+    """A conversation's flavor is set once and narrows a search only on request."""
+
+    @staticmethod
+    def _conversation(title: str, flavor: str | None = None) -> AppConversationInfo:
+        return AppConversationInfo(
+            id=uuid4(),
+            created_by_user_id=None,
+            sandbox_id='sandbox_flavor',
+            title=title,
+            flavor=flavor,
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('later_flavor', [None, 'finance'])
+    async def test_flavor_survives_a_later_save(
+        self,
+        service: SQLAppConversationInfoService,
+        later_flavor: str | None,
+    ):
+        """A lifecycle webhook rebuilds the record; it can neither clear nor change the flavor."""
+        # Arrange
+        conversation = self._conversation('Security test', flavor='cyber')
+        await service.save_app_conversation_info(conversation)
+
+        # Act
+        await service.save_app_conversation_info(
+            conversation.model_copy(update={'flavor': later_flavor, 'title': 'Rebuilt'})
+        )
+
+        # Assert
+        stored = await service.get_app_conversation_info(conversation.id)
+        assert stored is not None
+        assert stored.flavor == 'cyber'
+        assert stored.title == 'Rebuilt'
+
+    @pytest.mark.asyncio
+    async def test_flavor_is_recorded_when_the_start_saves_after_a_bare_row(
+        self,
+        service: SQLAppConversationInfoService,
+    ):
+        """The webhook can insert a bare row before the start saves its own."""
+        # Arrange
+        conversation = self._conversation('Security test', flavor='cyber')
+        await service.create_app_conversation_info(
+            conversation.model_copy(update={'flavor': None})
+        )
+
+        # Act
+        await service.save_app_conversation_info(conversation)
+
+        # Assert
+        stored = await service.get_app_conversation_info(conversation.id)
+        assert stored is not None
+        assert stored.flavor == 'cyber'
+
+    @pytest.mark.asyncio
+    async def test_search_without_a_flavor_filter_returns_every_conversation(
+        self,
+        service: SQLAppConversationInfoService,
+    ):
+        """Internal callers, such as sandbox cleanup, must keep seeing all of them."""
+        # Arrange
+        plain = self._conversation('Plain')
+        cyber = self._conversation('Security test', flavor='cyber')
+        for info in (plain, cyber):
+            await service.save_app_conversation_info(info)
+
+        # Act
+        page = await service.search_app_conversation_info()
+
+        # Assert
+        assert {item.id for item in page.items} == {plain.id, cyber.id}
+
+    @pytest.mark.asyncio
+    async def test_search_by_flavor(
+        self,
+        service: SQLAppConversationInfoService,
+    ):
+        # Arrange
+        plain = self._conversation('Plain')
+        cyber = self._conversation('Security test', flavor='cyber')
+        finance = self._conversation('Budget review', flavor='finance')
+        for info in (plain, cyber, finance):
+            await service.save_app_conversation_info(info)
+
+        # Act
+        page = await service.search_app_conversation_info(flavor__eq='cyber')
+
+        # Assert
+        assert [item.id for item in page.items] == [cyber.id]
+
+    @pytest.mark.asyncio
+    async def test_search_unflavored_only(
+        self,
+        service: SQLAppConversationInfoService,
+    ):
+        # Arrange
+        plain = self._conversation('Plain')
+        cyber = self._conversation('Security test', flavor='cyber')
+        for info in (plain, cyber):
+            await service.save_app_conversation_info(info)
+
+        # Act
+        page = await service.search_app_conversation_info(flavor__isnull=True)
+
+        # Assert
+        assert [item.id for item in page.items] == [plain.id]
+
+    @pytest.mark.asyncio
+    async def test_count_by_flavor(
+        self,
+        service: SQLAppConversationInfoService,
+    ):
+        # Arrange
+        for info in (
+            self._conversation('Plain one'),
+            self._conversation('Plain two'),
+            self._conversation('Security test', flavor='cyber'),
+        ):
+            await service.save_app_conversation_info(info)
+
+        # Act
+        cyber = await service.count_app_conversation_info(flavor__eq='cyber')
+        unflavored = await service.count_app_conversation_info(flavor__isnull=True)
+
+        # Assert
+        assert cyber == 1
+        assert unflavored == 2

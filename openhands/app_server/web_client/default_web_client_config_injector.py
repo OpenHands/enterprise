@@ -168,6 +168,12 @@ def _get_require_verified_emails() -> bool:
     return REQUIRE_VERIFIED_EMAILS
 
 
+def _get_agent_canvas_extra_mounts() -> list[str]:
+    from server.constants import AGENT_CANVAS_EXTRA_MOUNTS
+
+    return list(AGENT_CANVAS_EXTRA_MOUNTS)
+
+
 def _get_jira_dc_oauth_host() -> str | None:
     """Hostname of the Jira Data Center server when DC OAuth is configured.
 
@@ -410,6 +416,9 @@ class DefaultWebClientConfigInjector(WebClientConfigInjector):
         default_factory=_get_user_provisioning_enabled
     )
     require_verified_emails: bool = Field(default_factory=_get_require_verified_emails)
+    agent_canvas_extra_mounts: list[str] = Field(
+        default_factory=_get_agent_canvas_extra_mounts
+    )
     jira_dc_oauth_host: str | None = Field(default_factory=_get_jira_dc_oauth_host)
     jira_dc_service_account_managed: bool = Field(
         default_factory=_is_jira_dc_service_account_managed
@@ -535,6 +544,7 @@ class DefaultWebClientConfigInjector(WebClientConfigInjector):
             email_change_enabled=self.email_change_enabled,
             user_provisioning_enabled=self.user_provisioning_enabled,
             require_verified_emails=self.require_verified_emails,
+            agent_canvas_extra_mounts=self.agent_canvas_extra_mounts,
             jira_dc_oauth_host=self.jira_dc_oauth_host,
             jira_dc_service_account_managed=self.jira_dc_service_account_managed,
             jira_dc_service_account_email=self.jira_dc_service_account_email,

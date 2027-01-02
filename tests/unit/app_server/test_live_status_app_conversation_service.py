@@ -34,6 +34,7 @@ from openhands.app_server.app_conversation.additional_repositories import (
 )
 from openhands.app_server.app_conversation.app_conversation_models import (
     ARCHIVE_WORKSPACE_PATH_TAG_KEY,
+    FLAVOR_TAG_KEY,
     AgentType,
     AppConversationInfo,
     AppConversationStartRequest,
@@ -7961,6 +7962,100 @@ class TestLiveStatusAppConversationService:
             'environmenturl': 'https://env/new',
             'team': 'x',
         }
+
+    @pytest.mark.asyncio
+    async def test_update_app_conversation_refuses_to_share_a_flavored_conversation(
+        self,
+    ):
+        """Security findings and financial data stay with their owner."""
+        # Arrange
+        info = AppConversationInfo(
+            created_by_user_id='test_user_123',
+            sandbox_id='sandbox-1',
+            title='Security test',
+            flavor='cyber',
+        )
+        self.mock_app_conversation_info_service.get_app_conversation_info = AsyncMock(
+            return_value=info
+        )
+        self.mock_app_conversation_info_service.save_app_conversation_info = AsyncMock()
+
+        # Act
+        with pytest.raises(ValueError):
+            await self.service.update_app_conversation(
+                info.id, AppConversationUpdateRequest(public=True)
+            )
+
+        # Assert
+        self.mock_app_conversation_info_service.save_app_conversation_info.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ('origin_flavor', 'requested'), [('cyber', 'finance'), (None, 'cyber')]
+    )
+    async def test_a_conversation_started_from_another_takes_its_flavor(
+        self, origin_flavor, requested
+    ):
+        """A child, or a start in another conversation's sandbox, cannot pick a flavor."""
+        # Arrange
+        origin = AppConversationInfo(
+            created_by_user_id='test_user_123',
+            sandbox_id='sandbox-1',
+            flavor=origin_flavor,
+        )
+        request = AppConversationStartRequest(flavor=requested)
+
+        # Act
+        await self.service._apply_flavor(request, origin)
+
+        # Assert
+        assert request.flavor == origin_flavor
+
+    @pytest.mark.asyncio
+    async def test_a_requested_flavor_must_be_one_the_user_may_use(self):
+        # Arrange
+        request = AppConversationStartRequest(flavor='cyber')
+        refusal = HTTPException(status_code=403, detail='not available')
+
+        # Act
+        with patch(
+            'server.flavors.service.require_conversation_flavor',
+            new_callable=AsyncMock,
+            side_effect=refusal,
+        ) as check:
+            with pytest.raises(HTTPException) as refused:
+                await self.service._apply_flavor(request, None)
+
+        # Assert
+        assert refused.value.status_code == 403
+        check.assert_awaited_once_with('cyber', self.mock_user_context)
+
+    @patch(
+        'openhands.app_server.app_conversation.live_status_app_conversation_service.AsyncRemoteWorkspace'
+    )
+    @patch(
+        'openhands.app_server.app_conversation.live_status_app_conversation_service.ConversationInfo'
+    )
+    @pytest.mark.asyncio
+    async def test_start_app_conversation_records_the_flavor(
+        self, mock_conversation_info_class, mock_remote_workspace_class
+    ):
+        """A flavored start stores the flavor and mirrors it as a tag."""
+        # Arrange
+        request = AppConversationStartRequest(flavor='cyber')
+
+        # Act
+        with patch(
+            'server.flavors.service.require_conversation_flavor',
+            new_callable=AsyncMock,
+        ):
+            saved_info = await self._start_and_get_saved_info(
+                request, mock_conversation_info_class, mock_remote_workspace_class
+            )
+
+        # Assert
+        assert saved_info.flavor == 'cyber'
+        assert saved_info.tags[FLAVOR_TAG_KEY] == 'cyber'
 
     @pytest.mark.asyncio
     async def test_update_app_conversation_without_tags_keeps_existing_tags(self):

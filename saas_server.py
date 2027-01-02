@@ -65,6 +65,7 @@ from server.routes.email import api_router as email_router  # noqa: E402
 from server.routes.feature_flags import (  # noqa: E402
     feature_flag_router,
 )
+from server.routes.flavors import flavors_router  # noqa: E402
 from server.routes.github_proxy import add_github_proxy_routes  # noqa: E402
 from server.routes.gitlab_relay_admin import (  # noqa: E402
     gitlab_relay_admin_router,
@@ -281,6 +282,7 @@ base_app.include_router(admin_audit_events_router)  # Instance audit log (super 
 base_app.include_router(audit_log_retention_router)  # How long events are kept
 base_app.include_router(org_mcp_servers_router)  # Org-scoped MCP server listings
 base_app.include_router(org_canvas_apps_router)  # Org-approved Agent Canvas Apps
+base_app.include_router(flavors_router)  # Flavors the caller may open
 base_app.include_router(service_accounts_router)  # Service account admin
 base_app.include_router(all_hands_router)  # Follow-ups on service account conversations
 base_app.include_router(admin_user_router)
