@@ -94,8 +94,10 @@ Use made-up data only.
   and checks its numbers in Python.
 - **Trigger words are English.** In other languages the agent has to pick a skill from its description.
 - **Sandboxes older than SDK 1.49.5** do not know the analyzers used here and refuse the start request.
-- **Not yet checked in a running sandbox**: the recalculation script. It is written from LibreOffice's
-  documented settings.
+- **Checked once in a deployed test sandbox**: the recalculation script. There the sandbox had a library
+  path of its own and LibreOffice could not find its libraries until the script named its program folder,
+  which it now does. Another sandbox image may need something else; the agent says so and checks its
+  numbers in Python when recalculation fails.
 
 ## Design decisions
 

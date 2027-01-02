@@ -20,6 +20,8 @@ mkdir -p /tmp/finance-backup && cp "$FILE" /tmp/finance-backup/
 
 ## 2. Make the change with openpyxl
 
+Install it first if it is missing: `python3 -m pip install --quiet openpyxl`.
+
 ```python
 from openpyxl import load_workbook
 
@@ -54,7 +56,7 @@ command -v soffice >/dev/null || {
 Then save this as `/tmp/recalc.py` and run `python3 /tmp/recalc.py "$FILE"`:
 
 ```python
-import pathlib, shutil, subprocess, sys, tempfile
+import os, pathlib, shutil, subprocess, sys, tempfile
 
 ALWAYS_RECALCULATE = """<?xml version="1.0" encoding="UTF-8"?>
 <oor:items xmlns:oor="http://openoffice.org/2001/registry"
@@ -73,11 +75,16 @@ with tempfile.TemporaryDirectory() as tmp:
     (profile / "user" / "registrymodifications.xcu").write_text(ALWAYS_RECALCULATE)
     out = pathlib.Path(tmp, "out")
     out.mkdir()
+    # The workspace has a library path of its own, so LibreOffice is told
+    # where its own libraries are.
+    program = pathlib.Path(shutil.which("soffice")).resolve().parent
+    libraries = os.pathsep.join(filter(None, [str(program), os.environ.get("LD_LIBRARY_PATH")]))
     subprocess.run(
         ["soffice", f"-env:UserInstallation={profile.as_uri()}", "--headless",
          "--norestore", "--convert-to", "xlsx:Calc MS Excel 2007 XML",
          "--outdir", str(out), str(path)],
         check=True, timeout=300, capture_output=True,
+        env=dict(os.environ, LD_LIBRARY_PATH=libraries),
     )
     shutil.copyfile(out / (path.stem + ".xlsx"), path)
 print("recalculated", path.name)
